@@ -1,0 +1,16 @@
+.env
+.venv
+__pycache__/
+*.sqlite3
+*.sqlite3-journal
+node_modules/
+.env
+npm-debug.log*
+weather-assistant/.runtime/
+weather-assistant/.ollama-models/
+weather-assistant/data/runs.json
+weather-assistant/data/*.lock
+weather-assistant/data/scheduler-task.log
+weather-assistant/data/feedback.json
+weather-assistant/data/trial.json
+weather-assistant/data/web-recommendations.json

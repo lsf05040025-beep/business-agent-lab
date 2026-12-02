@@ -1,0 +1,124 @@
+name: Sejong weather outfit delivery
+
+on:
+  schedule:
+    - cron: "50 8 * * 1-5"
+      timezone: "Asia/Seoul"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sejong-weather-outfit-delivery
+  cancel-in-progress: false
+
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out application
+        uses: actions/checkout@v7
+        with:
+          path: app
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: app/weather-assistant/package-lock.json
+
+      - name: Require a private repository and configured credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: |
+          set -euo pipefail
+          is_private="$(curl --fail --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY" | jq -r '.private')"
+          if [[ "$is_private" != "true" ]]; then
+            echo "This workflow stores recommendation and feedback state. Make the repository private before enabling cloud delivery." >&2
+            exit 1
+          fi
+          if [[ -z "$OPENROUTER_API_KEY" || -z "$SERVERCHAN_SENDKEY" ]]; then
+            echo "Add repository Actions secrets OPENROUTER_API_KEY and SERVERCHAN_SENDKEY before running this workflow." >&2
+            exit 1
+          fi
+
+      - name: Restore private assistant state
+        id: restore-state
+        working-directory: app
+        env:
+          STATE_BRANCH: weather-assistant-state
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code origin "refs/heads/$STATE_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "refs/heads/$STATE_BRANCH:refs/remotes/origin/$STATE_BRANCH"
+          else
+            git push origin "HEAD:refs/heads/$STATE_BRANCH"
+            git fetch origin "refs/heads/$STATE_BRANCH:refs/remotes/origin/$STATE_BRANCH"
+          fi
+          git worktree add --track -b "$STATE_BRANCH" "$RUNNER_TEMP/weather-assistant-state" "origin/$STATE_BRANCH"
+          state_dir="$RUNNER_TEMP/weather-assistant-state/weather-assistant/data"
+          app_data="$GITHUB_WORKSPACE/app/weather-assistant/data"
+          mkdir -p "$app_data"
+          if [[ -f "$state_dir/feedback.json" ]]; then
+            cp "$state_dir/feedback.json" "$app_data/feedback.json"
+          else
+            cp "$GITHUB_WORKSPACE/app/weather-assistant/data/feedback.example.json" "$app_data/feedback.json"
+          fi
+          if [[ -f "$state_dir/runs.json" ]]; then
+            cp "$state_dir/runs.json" "$app_data/runs.json"
+          else
+            printf '{}\n' > "$app_data/runs.json"
+          fi
+
+      - name: Install dependencies
+        working-directory: app/weather-assistant
+        run: npm ci
+
+      - name: Verify application
+        working-directory: app/weather-assistant
+        run: |
+          npm run check
+          npm test
+
+      - name: Generate and send recommendation
+        working-directory: app/weather-assistant
+        env:
+          LLM_PROVIDER: openrouter
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: openrouter/free
+          NOTIFIER_CHANNEL: serverchan
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          DATA_DIR: ${{ github.workspace }}/app/weather-assistant/data
+        run: npm run schedule:once
+
+      - name: Persist private feedback and delivery history
+        if: always() && steps.restore-state.outcome == 'success'
+        env:
+          STATE_DIR: ${{ runner.temp }}/weather-assistant-state
+          STATE_BRANCH: weather-assistant-state
+        run: |
+          set -euo pipefail
+          mkdir -p "$STATE_DIR/weather-assistant/data"
+          for filename in feedback.json runs.json; do
+            source_file="$GITHUB_WORKSPACE/app/weather-assistant/data/$filename"
+            if [[ -f "$source_file" ]]; then
+              cp "$source_file" "$STATE_DIR/weather-assistant/data/$filename"
+            fi
+          done
+          git -C "$STATE_DIR" config user.name "github-actions[bot]"
+          git -C "$STATE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$STATE_DIR" add -f weather-assistant/data/feedback.json weather-assistant/data/runs.json
+          if git -C "$STATE_DIR" diff --cached --quiet; then
+            echo "Assistant state is unchanged."
+            exit 0
+          fi
+          git -C "$STATE_DIR" commit -m "Update weather assistant state"
+          git -C "$STATE_DIR" push origin "HEAD:refs/heads/$STATE_BRANCH"
